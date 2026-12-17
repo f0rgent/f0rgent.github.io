@@ -1,0 +1,255 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Color Reader</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;font-family:-apple-system,BlinkMacSystemFont,"Helvetica Neue",sans-serif;-webkit-font-smoothing:antialiased}
+  body{background:#f2f2f2;color:#111;transition:background-color .6s ease,color .6s ease;cursor:default;user-select:none}
+  #flash{position:fixed;inset:0;background:#000;opacity:0;pointer-events:none;transition:opacity .12s linear}
+  #msg{position:fixed;top:45%;left:0;right:0;text-align:center;font-size:28px;font-weight:300;letter-spacing:.01em;transition:opacity .3s ease;z-index:2}
+  #hint{position:fixed;top:calc(45% + 48px);left:0;right:0;text-align:center;font-size:14px;opacity:.6;z-index:2}
+  #info{position:fixed;left:48px;bottom:96px;z-index:2}
+  #hex{font-size:64px;font-weight:600;letter-spacing:.02em;cursor:pointer}
+  #sub{font-size:15px;opacity:.7;margin-top:4px}
+  #hist{position:fixed;left:48px;bottom:40px;display:flex;gap:10px;z-index:2}
+  #hist div{width:28px;height:28px;border-radius:50%;cursor:pointer;box-shadow:0 0 0 1px rgba(127,127,127,.35)}
+  #toast{position:fixed;top:32px;left:50%;transform:translateX(-50%);font-size:14px;padding:8px 16px;border-radius:20px;background:rgba(0,0,0,.6);color:#fff;opacity:0;transition:opacity .3s;z-index:3}
+  video{position:fixed;right:24px;bottom:24px;width:220px;border-radius:12px;transform:scaleX(-1);display:none;z-index:2}
+  canvas{display:none}
+</style>
+</head>
+<body>
+<div id="flash"></div>
+<div id="msg">Click to start</div>
+<div id="hint"></div>
+<div id="info"><div id="hex"></div><div id="sub"></div></div>
+<div id="hist"></div>
+<div id="toast">Copied</div>
+<video id="cam" playsinline muted></video>
+<canvas id="cv" width="160" height="120"></canvas>
+<script>
+(() => {
+  const $ = id => document.getElementById(id);
+  const msg = $('msg'), hint = $('hint'), flash = $('flash'), video = $('cam');
+  const cv = $('cv'), ctx = cv.getContext('2d', { willReadFrequently: true });
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  let state = 'idle', baseline = null, current = null, scanning = false;
+  let history = [];
+  try { history = JSON.parse(localStorage.getItem('colorReaderHistory') || '[]'); } catch (e) { history = []; }
+
+  function say(t, h = '') {
+    msg.style.opacity = 0;
+    setTimeout(() => { msg.textContent = t; msg.style.opacity = 1; }, 150);
+    hint.textContent = h;
+  }
+
+  // Average of the middle 30% of the frame, ignoring near-black and blown-out pixels.
+  function sample() {
+    if (video.readyState < 2) return null;
+    ctx.drawImage(video, 0, 0, cv.width, cv.height);
+    const w = Math.round(cv.width * 0.3), h = Math.round(cv.height * 0.3);
+    const x = Math.round((cv.width - w) / 2), y = Math.round((cv.height - h) / 2);
+    const d = ctx.getImageData(x, y, w, h).data;
+    let r = 0, g = 0, b = 0, n = 0, ar = 0, ag = 0, ab = 0;
+    for (let i = 0; i < d.length; i += 4) {
+      ar += d[i]; ag += d[i + 1]; ab += d[i + 2];
+      const mx = Math.max(d[i], d[i + 1], d[i + 2]), mn = Math.min(d[i], d[i + 1], d[i + 2]);
+      if (mx < 8 || mn > 250) continue;
+      r += d[i]; g += d[i + 1]; b += d[i + 2]; n++;
+    }
+    const all = d.length / 4;
+    if (n < all * 0.1) return [ar / all, ag / all, ab / all]; // mostly clipped: use everything
+    return [r / n, g / n, b / n];
+  }
+  const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+
+  async function averageFrames(ms) {
+    const acc = [0, 0, 0]; let n = 0; const end = performance.now() + ms;
+    await sleep(Math.min(180, ms / 2)); // let the camera react to the new screen light
+    while (performance.now() < end || n < 4) {
+      const s = sample();
+      if (s) { acc[0] += s[0]; acc[1] += s[1]; acc[2] += s[2]; n++; }
+      await sleep(30);
+      if (n >= 4 && performance.now() > end + 1000) break;
+    }
+    return n ? acc.map(v => v / n) : null;
+  }
+
+  // Color math
+  function rgb2hsl([r, g, b]) {
+    r /= 255; g /= 255; b /= 255;
+    const mx = Math.max(r, g, b), mn = Math.min(r, g, b), l = (mx + mn) / 2;
+    let h = 0, s = 0;
+    if (mx !== mn) {
+      const d = mx - mn;
+      s = l > .5 ? d / (2 - mx - mn) : d / (mx + mn);
+      h = mx === r ? (g - b) / d + (g < b ? 6 : 0) : mx === g ? (b - r) / d + 2 : (r - g) / d + 4;
+      h /= 6;
+    }
+    return [h, s, l];
+  }
+  function hsl2rgb([h, s, l]) {
+    if (s === 0) return [l, l, l].map(v => Math.round(v * 255));
+    const q = l < .5 ? l * (1 + s) : l + s - l * s, p = 2 * l - q;
+    const f = t => { t = (t + 1) % 1; return t < 1 / 6 ? p + (q - p) * 6 * t : t < .5 ? q : t < 2 / 3 ? p + (q - p) * (2 / 3 - t) * 6 : p; };
+    return [f(h + 1 / 3), f(h), f(h - 1 / 3)].map(v => Math.round(Math.max(0, Math.min(1, v)) * 255));
+  }
+  const hex = c => '#' + c.map(v => v.toString(16).padStart(2, '0')).join('').toUpperCase();
+  const lum = ([r, g, b]) => 0.2126 * r + 0.7152 * g + 0.0722 * b;
+
+  const NAMES = [['red',0],['orange',30],['yellow',55],['lime',90],['green',125],['teal',170],['cyan',190],['blue',220],['indigo',250],['purple',280],['magenta',310],['pink',340],['red',360]];
+  function colorName(c) {
+    const [h, s, l] = rgb2hsl(c);
+    if (l < .12) return 'black';
+    if (l > .92) return 'white';
+    if (s < .12) return l < .4 ? 'dark gray' : l > .7 ? 'light gray' : 'gray';
+    const deg = h * 360; let best = NAMES[0];
+    for (const n of NAMES) if (Math.abs(n[1] - deg) < Math.abs(best[1] - deg)) best = n;
+    let name = best[0];
+    if ((name === 'orange' || name === 'yellow') && l < .35) name = 'brown';
+    if (l < .3) name = 'dark ' + name; else if (l > .75) name = 'light ' + name;
+    return name;
+  }
+
+  function computeColor(dark, lit) {
+    const diff = lit.map((v, i) => Math.max(0, v - dark[i]));
+    const weak = Math.max(...diff) < 12;
+    const hueSrc = weak ? lit : diff;
+    const [h, s] = rgb2hsl(hueSrc);
+    const [, , l] = rgb2hsl(lit);
+    return { rgb: hsl2rgb([h, Math.min(1, s), l]), weak };
+  }
+
+  function show(c, save = true) {
+    current = c;
+    const dark = lum(c) > 150;
+    document.body.style.backgroundColor = hex(c);
+    document.body.style.color = dark ? '#111' : '#fff';
+    $('hex').textContent = hex(c);
+    $('sub').textContent = `RGB ${c.join(', ')} · ${colorName(c)}`;
+    if (save) {
+      history = [c, ...history.filter(h => hex(h) !== hex(c))].slice(0, 8);
+      try { localStorage.setItem('colorReaderHistory', JSON.stringify(history)); } catch (e) {}
+      renderHistory();
+    }
+  }
+  function renderHistory() {
+    const el = $('hist'); el.textContent = '';
+    history.forEach(c => {
+      const d = document.createElement('div');
+      d.style.background = hex(c); d.title = hex(c);
+      d.onclick = e => { e.stopPropagation(); show(c, false); };
+      el.appendChild(d);
+    });
+  }
+
+  function setFlash(color) {
+    flash.style.background = color;
+    flash.style.opacity = color ? 1 : 0;
+  }
+
+  async function scan() {
+    if (scanning) return; scanning = true;
+    try {
+      state = 'scan';
+      say('Hold it still');
+      // wait for stability ~0.7 s (max 4 s)
+      let last = sample(), stableSince = performance.now(); const t0 = performance.now();
+      while (performance.now() - stableSince < 700 && performance.now() - t0 < 4000) {
+        await sleep(60);
+        const s = sample(); if (!s || !last) continue;
+        if (dist(s, last) > 10) stableSince = performance.now();
+        last = s;
+      }
+      say('Reading the room');
+      setFlash('#000');
+      const dark = await averageFrames(400);
+      say('Lighting it');
+      setFlash('#fff');
+      const lit = await averageFrames(400);
+      setFlash('');
+      if (!dark || !lit) throw new Error('no frames');
+      const { rgb, weak } = computeColor(dark, lit);
+      say('Got it', weak ? 'Move it closer for a truer color' : '');
+      show(rgb);
+      await sleep(900);
+      // wait for the object to leave before arming again
+      state = 'away';
+      say('Hold up the next thing', weak ? 'Move it closer for a truer color' : '');
+      const t1 = performance.now();
+      while (performance.now() - t1 < 15000) {
+        const s = sample();
+        if (s && baseline && dist(s, baseline) < 30) break;
+        await sleep(150);
+      }
+    } catch (e) {
+      say('Scan failed. Press Space to try again');
+    } finally {
+      setFlash(''); // never leave the screen black or white
+      state = 'idle'; scanning = false;
+    }
+  }
+
+  async function watchLoop() {
+    while (true) {
+      await sleep(120);
+      if (state !== 'idle' || scanning) continue;
+      const s = sample();
+      if (!s) continue;
+      if (!baseline) { baseline = s; continue; }
+      if (dist(s, baseline) > 45) scan();
+      else baseline = baseline.map((v, i) => v * 0.97 + s[i] * 0.03); // slow drift with room light
+    }
+  }
+
+  async function start() {
+    if (video.srcObject) return;
+    say('Asking for the camera');
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480 }, audio: false });
+      video.srcObject = stream; await video.play();
+      const track = stream.getVideoTracks()[0];
+      try {
+        const caps = track.getCapabilities ? track.getCapabilities() : {};
+        const adv = {};
+        if (caps.exposureMode && caps.exposureMode.includes('manual')) adv.exposureMode = 'manual';
+        if (caps.whiteBalanceMode && caps.whiteBalanceMode.includes('manual')) adv.whiteBalanceMode = 'manual';
+        if (Object.keys(adv).length) await track.applyConstraints({ advanced: [adv] });
+      } catch (e) {}
+      track.onended = () => say('Camera disconnected. Reload the page');
+      await sleep(800);
+      baseline = sample();
+      say('Hold up the next thing', 'or press Space');
+      watchLoop();
+    } catch (e) {
+      const n = e && e.name;
+      if (n === 'NotAllowedError') say('Camera blocked', 'Allow it in System Settings > Privacy & Security > Camera, and in the browser address bar. Then reload.');
+      else if (n === 'NotReadableError') say('Camera is busy', 'Close FaceTime, Zoom or other apps using it, then reload.');
+      else if (n === 'NotFoundError') say('No camera found');
+      else say('Camera unavailable', 'Open this file in Chrome and allow the camera.');
+    }
+  }
+
+  function copy() {
+    if (!current) return;
+    navigator.clipboard.writeText(hex(current)).then(() => {
+      const t = $('toast'); t.style.opacity = 1; setTimeout(() => t.style.opacity = 0, 1000);
+    }).catch(() => {});
+  }
+
+  document.body.addEventListener('click', start);
+  $('hex').addEventListener('click', e => { e.stopPropagation(); copy(); });
+  document.addEventListener('keydown', e => {
+    if (e.code === 'Space') { e.preventDefault(); if (video.srcObject) scan(); else start(); }
+    else if (e.key === 'c' || e.key === 'C') copy();
+    else if (e.key === 'v' || e.key === 'V') video.style.display = video.style.display === 'block' ? 'none' : 'block';
+    else if (e.key === 'f' || e.key === 'F') { if (!document.fullscreenElement) document.documentElement.requestFullscreen().catch(() => {}); }
+  });
+  renderHistory();
+  if (history[0]) show(history[0], false);
+})();
+</script>
+</body>
+</html>
