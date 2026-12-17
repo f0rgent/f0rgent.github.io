@@ -13,6 +13,10 @@ Try it: https://f0rgent.github.io/color-reader/ (Chrome, allow the camera)
 3. Save the HTML file it gives you.
 4. Open the file in Chrome and allow the camera.
 
+## Want it as a Mac app?
+
+The prompt has an optional Mac app part. In the Claude desktop app, Claude can publish it as an artifact you install as an app: menu bar icon, and Cmd+Shift+K to scan from anywhere. Or just ask Claude: "turn it into a Mac app that lives in my menu bar".
+
 ## Keys
 
 - Space: scan now

@@ -30,4 +30,6 @@ Extras:
 
 Look: minimal Apple-style. System font (-apple-system), lots of empty space, no buttons on screen except the history row, no borders, no emoji.
 
+Optional, Mac app: if you can publish Claude artifacts, build it as an artifact instead and make it installable as a Mac app from the Claude desktop app (desktop capability). Add a menu bar icon that opens the window, and a global shortcut (Cmd+Shift+K) that opens it and starts a scan. Everything else stays the same. Then tell me how to install it.
+
 Before you finish, check your code for: camera permission errors, the camera being used by another app, a MacBook with no camera access, and a screen that stays black if a scan fails. At the end, give me 3 short lines on how to open it: save the file, open in Chrome, allow the camera.
